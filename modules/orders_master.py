@@ -8,7 +8,6 @@ import pandas as pd
 import streamlit as st
 from rapidfuzz import fuzz
 from modules.common_utils import parse_num, parse_date
-from geopy.geocoders import ArcGIS
 
 # Import hàm geocode và clean_address từ module warehouse nếu có
 try:
@@ -40,23 +39,23 @@ ORDER_FIELDS = {
 # ============================================================================
 def process_order_record(rec: dict, product_lookup: dict) -> dict:
     out = {}
-    out["ORDER_ID"]      = str(rec.get("ORDER_ID", "")).strip() if rec.get("ORDER_ID") else ""
+    out["ORDER_ID"]      = str(rec.get("ORDER_ID", "")).strip() if rec.get("ORDER_ID") is not None else ""
     out["ORDER_DATE"]    = parse_date(rec.get("ORDER_DATE"))
     out["DELIVERY_DATE"] = parse_date(rec.get("DELIVERY_DATE"))
 
-    # Giữ nguyên giá trị thực tế từ trường SHIFT (khung giờ cụ thể, tên ca, Flexible...), không ép cứng
+    # Giữ nguyên giá trị thực tế từ trường SHIFT (không gán cứng)
     raw_shift = rec.get("SHIFT")
     if raw_shift is None or pd.isna(raw_shift) or str(raw_shift).strip().lower() in ["", "nan", "none"]:
         out["SHIFT"] = ""
     else:
         out["SHIFT"] = str(raw_shift).strip()
 
-    out["CUSTOMER_ID"]   = str(rec.get("CUSTOMER_ID", "")).strip() if rec.get("CUSTOMER_ID") else ""
-    out["CUSTOMER_NAME"] = str(rec.get("CUSTOMER_NAME", "")).strip() if rec.get("CUSTOMER_NAME") else "Khách lẻ"
+    out["CUSTOMER_ID"]   = str(rec.get("CUSTOMER_ID", "")).strip() if rec.get("CUSTOMER_ID") is not None else ""
+    out["CUSTOMER_NAME"] = str(rec.get("CUSTOMER_NAME", "")).strip() if rec.get("CUSTOMER_NAME") is not None and str(rec.get("CUSTOMER_NAME")).strip() else "Khách lẻ"
     type_raw = str(rec.get("TYPE", "")).strip().upper()
     out["TYPE"] = "B2B" if "B2B" in type_raw or "CÔNG TY" in out["CUSTOMER_NAME"].upper() else "B2C"
-    out["LOCATION"]   = str(rec.get("LOCATION", "")).strip() if rec.get("LOCATION") else ""
-    out["PRODUCT_ID"] = str(rec.get("PRODUCT_ID", "")).strip() if rec.get("PRODUCT_ID") else ""
+    out["LOCATION"]   = str(rec.get("LOCATION", "")).strip() if rec.get("LOCATION") is not None else ""
+    out["PRODUCT_ID"] = str(rec.get("PRODUCT_ID", "")).strip() if rec.get("PRODUCT_ID") is not None else ""
     qty = max(1, int(parse_num(rec.get("QUANTITY")) or 1))
     out["QUANTITY"] = qty
 
@@ -69,7 +68,7 @@ def process_order_record(rec: dict, product_lookup: dict) -> dict:
     return out
 
 def validate_orders(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
+    out = df.copy().reset_index(drop=True)
     dup_id = out["ORDER_ID"].astype(str).duplicated(keep=False)
     msgs = []
     for i, row in out.iterrows():
@@ -86,7 +85,7 @@ def validate_orders(df: pd.DataFrame) -> pd.DataFrame:
             errs.append("Thiếu địa chỉ LOCATION")
         if not str(row.get("PRODUCT_ID", "")).strip():
             errs.append("Thiếu PRODUCT_ID")
-        if row.get("TOTAL_VOLUME_M3", 0) <= 0:
+        if float(row.get("TOTAL_VOLUME_M3") or 0) <= 0:
             errs.append("VOLUME=0 (Check PRODUCT_ID xem đúng danh mục sản phẩm chưa)")
         msgs.append("❌ " + "; ".join(errs) if errs else "✅ Hợp lệ")
     out["KIỂM_TRA"] = msgs
@@ -98,9 +97,8 @@ def validate_orders(df: pd.DataFrame) -> pd.DataFrame:
 def render_orders_input_section():
     st.subheader("🧾 4. Nhập Dữ Liệu Đơn Hàng (Orders Master Data)")
 
-    # Đọc Lookup dữ liệu Sản phẩm từ session state (nếu người dùng đã nhập bước trước)
     product_lookup = {}
-    if "prod_final_df" in st.session_state:
+    if "prod_final_df" in st.session_state and st.session_state["prod_final_df"] is not None:
         pdf = st.session_state["prod_final_df"]
         for _, prow in pdf.iterrows():
             pid = str(prow.get("ID_PRODUCT", "")).strip()
@@ -142,7 +140,7 @@ def render_orders_input_section():
             column_config={
                 "SHIFT": st.column_config.TextColumn(
                     "Ca giao hàng / Khung giờ",
-                    help="Nhập tự do khung giờ cụ thể (vd: 08:30 - 10:30), tên ca hoặc để trống/Flexible"
+                    help="Giữ nguyên khung giờ cụ thể hoặc tên ca"
                 ),
                 "TYPE": st.column_config.SelectboxColumn("Loại khách hàng", options=["B2B", "B2C"], required=True),
                 "QUANTITY": st.column_config.NumberColumn("Số lượng (Units)", min_value=1, step=1)
@@ -191,14 +189,16 @@ def render_orders_input_section():
                 )
 
         # ============================================================================
-        # 🚀 CHUẨN HÓA, TÍNH VOL & WEIGHT, QUÉT ARCGIS GEOCODE
+        # 🚀 CHUẨN HÓA, TÍNH VOL & WEIGHT, QUÉT ARCGIS GEOCODE (CÓ CACHE ĐỊA CHỈ TRÙNG)
         # ============================================================================
         st.divider()
         if st.button("🚀 Chuẩn Hóa Đơn Hàng & Quét Tọa Độ", type="primary", key="btn_process_ord"):
             processed_rows = []
+            geo_cache = {}
             progress_bar = st.progress(0.0)
             status_text = st.empty()
             total_rows = len(raw_df)
+
             for idx, (_, row) in enumerate(raw_df.iterrows()):
                 rec = {}
                 for target_field, mapped_col in chosen_mapping.items():
@@ -207,18 +207,67 @@ def render_orders_input_section():
                     else:
                         rec[target_field] = None
 
-                # Xử lý record & Tính toán tổng m3, kg từ Product
                 p_rec = process_order_record(rec, product_lookup)
-
-                # Quét ArcGIS Geocoding địa chỉ khách
                 cleaned_loc = clean_address(p_rec["LOCATION"])
                 lat, lng, geo_status = None, None, "— Chưa quét"
+
                 if do_geocode and cleaned_loc:
-                    status_text.text(f"🌍 Đang geocode đơn hàng [{idx+1}/{total_rows}]: {cleaned_loc}...")
-                    geo_res = geocode_address(cleaned_loc)
-                    lat, lng = geo_res["lat"], geo_res["lng"]
-                    geo_status = geo_res["status"]
+                    if cleaned_loc in geo_cache:
+                        lat, lng, geo_status = geo_cache[cleaned_loc]
+                    else:
+                        status_text.text(f"🌍 Đang geocode đơn hàng [{idx+1}/{total_rows}]: {cleaned_loc}...")
+                        try:
+                            geo_res = geocode_address(cleaned_loc)
+                            lat, lng = geo_res.get("lat"), geo_res.get("lng")
+                            geo_status = geo_res.get("status", "⚠️ Lỗi geocode")
+                        except Exception as ge:
+                            lat, lng, geo_status = None, None, f"❌ Lỗi: {ge}"
+                        geo_cache[cleaned_loc] = (lat, lng, geo_status)
 
                 p_rec["LOCATION"] = cleaned_loc
                 p_rec["LAT"] = lat
                 p_rec["LNG"] = lng
+                p_rec["TRẠNG_THÁI_GEOCODE"] = geo_status
+                processed_rows.append(p_rec)
+                progress_bar.progress((idx + 1) / total_rows)
+
+            status_text.empty()
+            progress_bar.empty()
+
+            final_df = validate_orders(pd.DataFrame(processed_rows))
+            st.session_state["ord_final_df"] = final_df
+            st.rerun()
+
+    # ============================================================================
+    # 📋 BẢNG OUTPUT ĐƠN HÀNG & NÚT TẢI DIM_ORDERS.XLSX
+    # ============================================================================
+    if "ord_final_df" in st.session_state and st.session_state["ord_final_df"] is not None:
+        st.markdown("### 📋 Danh Sách Đơn Hàng Đã Chuẩn Hóa (Cho phép kiểm tra & chỉnh sửa)")
+        edited_final_df = st.data_editor(
+            st.session_state["ord_final_df"],
+            num_rows="dynamic",
+            column_order=[
+                "ORDER_ID", "ORDER_DATE", "DELIVERY_DATE", "SHIFT", "CUSTOMER_ID", "CUSTOMER_NAME",
+                "TYPE", "LOCATION", "PRODUCT_ID", "QUANTITY", "TOTAL_VOLUME_M3", "TOTAL_WEIGHT_KG",
+                "LAT", "LNG", "TRẠNG_THÁI_GEOCODE", "KIỂM_TRA"
+            ],
+            key="ord_final_editor"
+        )
+
+        # Xuất file DIM_ORDERS.xlsx từ bảng mới nhất
+        out_dir = "output_orders"
+        os.makedirs(out_dir, exist_ok=True)
+        xlsx_path = os.path.join(out_dir, "DIM_ORDERS.xlsx")
+        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+            edited_final_df.drop(columns=["KIỂM_TRA", "TRẠNG_THÁI_GEOCODE"], errors="ignore").to_excel(
+                writer, sheet_name="DIM_ORDERS", index=False
+            )
+        with open(xlsx_path, "rb") as f:
+            st.download_button(
+                label="⬇️ Tải file chốt DIM_ORDERS.xlsx",
+                data=f,
+                file_name="DIM_ORDERS.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_dim_orders"
+            )
+        st.success("✅ Đã ghi nhận và sẵn sàng lưu file `output_orders/DIM_ORDERS.xlsx`!")
