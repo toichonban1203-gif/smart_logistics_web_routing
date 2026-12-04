@@ -7,3 +7,5 @@ unidecode
 geopy
 requests
 plotly
+ortools
+scikit-learn
