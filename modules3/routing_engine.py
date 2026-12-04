@@ -322,7 +322,6 @@ def assign_kmeans_allowed_vehicles(df_orders: pd.DataFrame, df_fleet: pd.DataFra
         else:
             chosen_vehs = fleet_indexed
 
-        # Ép kiểu int thuần Python để tương thích 100% với SWIG C++ của OR-Tools
         v_idxs = [int(x) for x in chosen_vehs["VEH_IDX"].tolist()]
         v_ids = [str(x) for x in chosen_vehs["ID_VEHICLE"].tolist()]
         allowed_indices_list.append(v_idxs)
@@ -418,13 +417,14 @@ def solve_morning_vrp_ortools(
     routing.AddDimensionWithVehicleCapacity(weight_cb_idx, 0, cap_weights_g, True, "WeightCapacity")
     routing.AddDimensionWithVehicleCapacity(volume_cb_idx, 0, cap_volumes_cm3, True, "VolumeCapacity")
 
-    # Gán quyền xe được phép phục vụ & phí phạt bỏ đơn (ép kiểu int thuần Python)
+    # Gán quyền xe được phép phục vụ qua VehicleVar (tương thích Python 3.14 SWIG) & phí phạt bỏ đơn
     for order_idx in range(num_orders):
         node_idx = int(order_idx + 1)
         routing_idx = int(manager.NodeToIndex(node_idx))
         raw_allowed = orders_clustered.loc[order_idx, "ALLOWED_VEHICLE_INDICES"]
-        allowed_vehs = [int(v) for v in raw_allowed] if raw_allowed else [int(i) for i in range(num_vehicles)]
-        routing.SetAllowedVehiclesForIndex(allowed_vehs, routing_idx)
+        allowed_vehs = sorted(list({int(v) for v in raw_allowed})) if raw_allowed else list(range(num_vehicles))
+        if 0 < len(allowed_vehs) < num_vehicles:
+            routing.VehicleVar(routing_idx).SetValues(allowed_vehs)
         routing.AddDisjunction([routing_idx], int(penalty_cost))
 
     s1_end_min = int(orders_clustered["TW_END_MIN"].max()) if num_orders > 0 else 240
@@ -628,7 +628,7 @@ def render_step2_morning_routing(df_fleet: pd.DataFrame, df_warehouse: pd.DataFr
         k3.metric("🛣️ Tổng Quãng Đường", f"{df_routes['Quãng Đường (km)'].sum():,.1f} km" if not df_routes.empty else "0 km")
         k4.metric("💰 Tổng Chi Phí Vận Hành", f"{df_routes['Chi Phí Tuyến (VNĐ)'].sum():,.0f} đ" if not df_routes.empty else "0 đ")
 
-        st.markdown("#### 1. Bảng Phân Cụm K-Means & Quyền Xe Được Phép Phục Vụ (`SetAllowedVehiclesForIndex`)")
+        st.markdown("#### 1. Bảng Phân Cụm K-Means & Quyền Xe Được Phép Phục Vụ")
         st.dataframe(
             res["orders_clustered"][["ORDER_ID", "CUSTOMER_NAME", "CLUSTER_ID", "ALLOWED_VEHICLE_IDS", "TW_START_MIN", "TW_END_MIN", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3"]],
             use_container_width=True,
