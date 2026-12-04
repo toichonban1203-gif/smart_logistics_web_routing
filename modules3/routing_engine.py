@@ -296,7 +296,7 @@ def assign_kmeans_allowed_vehicles(df_orders: pd.DataFrame, df_fleet: pd.DataFra
         cluster_stats[cid] = {"weight": tot_w, "volume": tot_v, "round_trip_km": max_dist_depot}
 
     fleet_indexed = df_fleet.copy().reset_index(drop=True)
-    fleet_indexed["VEH_IDX"] = fleet_indexed.index
+    fleet_indexed["VEH_IDX"] = [int(i) for i in range(len(fleet_indexed))]
 
     allowed_indices_list = []
     allowed_ids_list = []
@@ -322,8 +322,9 @@ def assign_kmeans_allowed_vehicles(df_orders: pd.DataFrame, df_fleet: pd.DataFra
         else:
             chosen_vehs = fleet_indexed
 
-        v_idxs = chosen_vehs["VEH_IDX"].tolist()
-        v_ids = chosen_vehs["ID_VEHICLE"].tolist()
+        # Ép kiểu int thuần Python để tương thích 100% với SWIG C++ của OR-Tools
+        v_idxs = [int(x) for x in chosen_vehs["VEH_IDX"].tolist()]
+        v_ids = [str(x) for x in chosen_vehs["ID_VEHICLE"].tolist()]
         allowed_indices_list.append(v_idxs)
         allowed_ids_list.append(", ".join(v_ids))
 
@@ -352,14 +353,14 @@ def solve_morning_vrp_ortools(
     fleet["VARIABLE_COST"] = pd.to_numeric(fleet["VARIABLE_COST"], errors="coerce").fillna(5000.0)
 
     orders_clustered = assign_kmeans_allowed_vehicles(df_morning_orders, fleet, depot_lat, depot_lng)
-    num_orders = len(orders_clustered)
-    num_vehicles = len(fleet)
-    num_nodes = num_orders + 1
+    num_orders = int(len(orders_clustered))
+    num_vehicles = int(len(fleet))
+    num_nodes = int(num_orders + 1)
 
     node_lats = [depot_lat] + pd.to_numeric(orders_clustered["LAT"], errors="coerce").fillna(depot_lat).tolist()
     node_lngs = [depot_lng] + pd.to_numeric(orders_clustered["LNG"], errors="coerce").fillna(depot_lng).tolist()
 
-    dist_matrix_m = np.zeros((num_nodes, num_nodes), dtype=int)
+    dist_matrix_m = [[0] * num_nodes for _ in range(num_nodes)]
     for i in range(num_nodes):
         for j in range(num_nodes):
             if i != j:
@@ -388,7 +389,7 @@ def solve_morning_vrp_ortools(
     routing.SetArcCostEvaluatorOfAllVehicles(dist_cb_idx)
 
     for v_idx in range(num_vehicles):
-        routing.SetFixedCostOfVehicle(int(fleet.loc[v_idx, "FIXED_COST"]), v_idx)
+        routing.SetFixedCostOfVehicle(int(fleet.loc[v_idx, "FIXED_COST"]), int(v_idx))
 
     max_dist_caps_m = [int(round(float(d) * 1000)) for d in fleet["MAX_DISTANCE"]]
     routing.AddDimensionWithVehicleCapacity(
@@ -403,10 +404,10 @@ def solve_morning_vrp_ortools(
     volumes_cm3 = [0] + [int(round(float(v) * 10000)) for v in orders_clustered["TOTAL_VOLUME_M3"]]
 
     def weight_callback(from_index):
-        return weights_g[manager.IndexToNode(from_index)]
+        return int(weights_g[manager.IndexToNode(from_index)])
 
     def volume_callback(from_index):
-        return volumes_cm3[manager.IndexToNode(from_index)]
+        return int(volumes_cm3[manager.IndexToNode(from_index)])
 
     weight_cb_idx = routing.RegisterUnaryTransitCallback(weight_callback)
     volume_cb_idx = routing.RegisterUnaryTransitCallback(volume_callback)
@@ -417,15 +418,17 @@ def solve_morning_vrp_ortools(
     routing.AddDimensionWithVehicleCapacity(weight_cb_idx, 0, cap_weights_g, True, "WeightCapacity")
     routing.AddDimensionWithVehicleCapacity(volume_cb_idx, 0, cap_volumes_cm3, True, "VolumeCapacity")
 
+    # Gán quyền xe được phép phục vụ & phí phạt bỏ đơn (ép kiểu int thuần Python)
     for order_idx in range(num_orders):
-        node_idx = order_idx + 1
-        routing_idx = manager.NodeToIndex(node_idx)
-        allowed_vehs = orders_clustered.loc[order_idx, "ALLOWED_VEHICLE_INDICES"]
+        node_idx = int(order_idx + 1)
+        routing_idx = int(manager.NodeToIndex(node_idx))
+        raw_allowed = orders_clustered.loc[order_idx, "ALLOWED_VEHICLE_INDICES"]
+        allowed_vehs = [int(v) for v in raw_allowed] if raw_allowed else [int(i) for i in range(num_vehicles)]
         routing.SetAllowedVehiclesForIndex(allowed_vehs, routing_idx)
         routing.AddDisjunction([routing_idx], int(penalty_cost))
 
     s1_end_min = int(orders_clustered["TW_END_MIN"].max()) if num_orders > 0 else 240
-    horizon_min = max(s1_end_min + 120, 480)
+    horizon_min = int(max(s1_end_min + 120, 480))
     max_slack_min = 60
 
     vehicle_time_cbs = []
@@ -440,8 +443,8 @@ def solve_morning_vrp_ortools(
                 to_node = manager.IndexToNode(to_index)
                 dist_km = dist_matrix_m[from_node][to_node] / 1000.0
                 travel_min = int(math.ceil((dist_km / spd) * 60.0))
-                svc_min = service_time_min if from_node != 0 else 0
-                return travel_min + svc_min
+                svc_min = int(service_time_min) if from_node != 0 else 0
+                return int(travel_min + svc_min)
             return time_cb
 
         cb_i = routing.RegisterTransitCallback(make_time_cb(eff_spd_kmh))
@@ -449,25 +452,25 @@ def solve_morning_vrp_ortools(
 
     routing.AddDimensionWithVehicleTransits(
         vehicle_time_cbs,
-        max_slack_min,
-        horizon_min,
+        int(max_slack_min),
+        int(horizon_min),
         False,
         "Time"
     )
     time_dimension = routing.GetDimensionOrDie("Time")
 
     for order_idx in range(num_orders):
-        node_idx = order_idx + 1
-        routing_idx = manager.NodeToIndex(node_idx)
+        node_idx = int(order_idx + 1)
+        routing_idx = int(manager.NodeToIndex(node_idx))
         tw_start = int(orders_clustered.loc[order_idx, "TW_START_MIN"])
         tw_end = int(orders_clustered.loc[order_idx, "TW_END_MIN"])
-        time_dimension.CumulVar(routing_idx).SetRange(max(0, tw_start), max(tw_start + 15, tw_end))
+        time_dimension.CumulVar(routing_idx).SetRange(int(max(0, tw_start)), int(max(tw_start + 15, tw_end)))
 
     for v_idx in range(num_vehicles):
-        time_dimension.CumulVar(routing.Start(v_idx)).SetRange(0, horizon_min)
-        time_dimension.CumulVar(routing.End(v_idx)).SetRange(0, horizon_min)
-        routing.AddVariableMinimizedByFinalizer(time_dimension.CumulVar(routing.Start(v_idx)))
-        routing.AddVariableMinimizedByFinalizer(time_dimension.CumulVar(routing.End(v_idx)))
+        time_dimension.CumulVar(routing.Start(int(v_idx))).SetRange(0, int(horizon_min))
+        time_dimension.CumulVar(routing.End(int(v_idx))).SetRange(0, int(horizon_min))
+        routing.AddVariableMinimizedByFinalizer(time_dimension.CumulVar(routing.Start(int(v_idx))))
+        routing.AddVariableMinimizedByFinalizer(time_dimension.CumulVar(routing.End(int(v_idx))))
 
     search_parameters = pywrapcp.DefaultRoutingSearchParameters()
     search_parameters.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.SAVINGS
@@ -512,10 +515,10 @@ def solve_morning_vrp_ortools(
             while not routing.IsEnd(index):
                 node_idx = manager.IndexToNode(index)
                 time_var = time_dimension.CumulVar(index)
-                arr_min = solution.Min(time_var)
+                arr_min = int(solution.Min(time_var))
 
                 next_index = solution.Value(routing.NextVar(index))
-                slack_val = solution.Min(time_dimension.SlackVar(index)) if not routing.IsEnd(next_index) else 0
+                slack_val = int(solution.Min(time_dimension.SlackVar(index))) if not routing.IsEnd(next_index) else 0
                 total_slack_min += max(0, slack_val)
 
                 if node_idx > 0:
@@ -537,7 +540,7 @@ def solve_morning_vrp_ortools(
                         "Loại Xe": truck_name,
                         "Thứ Tự Điểm": stop_seq,
                         "Mã Đơn": ord_row["ORDER_ID"],
-                        "Cụm K-Means": ord_row["CLUSTER_ID"],
+                        "Cụm K-Means": int(ord_row["CLUSTER_ID"]),
                         "Khách Hàng": ord_row["CUSTOMER_NAME"],
                         "Địa Chỉ": ord_row["LOCATION"],
                         "Khung Giờ Yêu Cầu (Phút)": f"({tw_s}, {tw_e})",
@@ -550,7 +553,7 @@ def solve_morning_vrp_ortools(
 
                 index = next_index
 
-            end_arr_min = solution.Min(time_dimension.CumulVar(index))
+            end_arr_min = int(solution.Min(time_dimension.CumulVar(index)))
             total_dist_km = round(solution.Min(dist_dim.CumulVar(index)) / 1000.0, 2)
             total_cost = round(fix_c + total_dist_km * var_c, 0)
             stop_ids.append(depot_name)
