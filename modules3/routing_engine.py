@@ -5,12 +5,10 @@ import math
 import numpy as np
 import pandas as pd
 import streamlit as st
-from ortools.constraint_solver import routing_enums_pb2
-from ortools.constraint_solver import pywrapcp
+import pydeck as pdk
 
 # ============================================================================
-# MODULE 3: ROUTING & DISPATCH ENGINE
-# TƯ DUY NGHIỆP VỤ: BEARING ANGLE + K-MEDOIDS + 2-PHASE (HARDCORE -> INSERTION)
+# MODULE 3: ROUTING & DISPATCH ENGINE (CHUẨN NGHIỆP VỤ 100% + TRỰC QUAN HÓA)
 # ============================================================================
 
 def time_str_to_minutes(t_str: str):
@@ -24,6 +22,12 @@ def time_str_to_minutes(t_str: str):
         if 0 <= hh <= 24 and 0 <= mm < 60:
             return hh * 60 + mm
     return None
+
+def minutes_to_hhmm(rel_min: int, t0_abs_min: int) -> str:
+    tot = int(t0_abs_min + rel_min)
+    hh = (tot // 60) % 24
+    mm = tot % 60
+    return f"{hh:02d}:{mm:02d}"
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     if any(pd.isna(v) for v in [lat1, lon1, lat2, lon2]):
@@ -44,8 +48,7 @@ def calculate_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) ->
     dlon = math.radians(float(lon2) - float(lon1))
     y = math.sin(dlon) * math.cos(phi2)
     x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
-    brng = math.degrees(math.atan2(y, x))
-    return (brng + 360.0) % 360.0
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
 
 def angular_diff_deg(b1: float, b2: float) -> float:
     diff = abs(b1 - b2) % 360.0
@@ -67,33 +70,26 @@ def classify_location_zone(address: str, traffic_matrix: list) -> tuple:
                     matched_tf = float(raw_tf)
                 break
 
-    # Chuẩn hóa tên Zone không bao giờ để trống
     old_inner = ["hoàn kiếm", "ba đình", "đống đa", "hai bà trưng", "phố cổ", "hàng "]
     new_inner = ["cầu giấy", "thanh xuân", "tây hồ", "nam từ liêm", "bắc từ liêm", "hoàng mai", "long biên", "hà đông", "phương liệt", "khương mai", "nhân chính"]
     suburban  = ["đông anh", "gia lâm", "thanh trì", "hoài đức", "đan phượng", "thạch thất", "quốc oai", "sóc sơn", "mê linh", "chương mỹ", "thường tín", "phú xuyên", "tây phương", "sơn tây", "ba vì", "phúc thọ", "ứng hòa", "mỹ đức"]
 
     if any(k in addr_low for k in old_inner) or "cũ" in matched_area.lower():
-        zone_name = "Nội thành cũ"
-        default_tf = 1.45
+        zone_name, default_tf = "Nội thành cũ", 1.45
     elif any(k in addr_low for k in new_inner) or "mới" in matched_area.lower() or "nội" in matched_area.lower():
-        zone_name = "Nội thành mới"
-        default_tf = 1.25
+        zone_name, default_tf = "Nội thành mới", 1.25
     elif any(k in addr_low for k in suburban) or "ngoại" in matched_area.lower():
-        zone_name = "Ngoại thành"
-        default_tf = 1.15
+        zone_name, default_tf = "Ngoại thành", 1.15
     elif "hà nội" in addr_low:
-        zone_name = "Nội thành mới"
-        default_tf = 1.25
+        zone_name, default_tf = "Nội thành mới", 1.25
     else:
-        zone_name = "Tỉnh lẻ"
-        default_tf = 1.05
+        zone_name, default_tf = "Tỉnh lẻ", 1.05
 
-    # Chặn ngưỡng hệ số tắc đường thực tế trong [1.0, 2.2] tránh làm méo thời gian chạy
     final_tf = matched_tf if (matched_tf is not None and 1.0 <= matched_tf <= 2.2) else default_tf
     return zone_name, round(final_tf, 2)
 
 # ----------------------------------------------------------------------------
-# BƯỚC 1: LỌC FCL 3PL, CÂN BẰNG CA & BEARING ANGLE (<= 45 ĐỘ TIỆN ĐƯỜNG)
+# BƯỚC 1: LỌC SIÊU TRƯỜNG SIÊU TRỌNG (FCL 3PL) + CHIA CA + BEARING ANGLE (<=45°)
 # ----------------------------------------------------------------------------
 def parse_shift_ranges_from_prerouting(shifts_cfg: list):
     parsed = []
@@ -189,16 +185,16 @@ def step1_allocate_orders_to_shifts(
         for _, r in df.iterrows()
     ]
 
-    # 1. LỌC ĐƠN SIÊU TRƯỜNG SIÊU TRỌNG -> ĐẨY THẲNG POOL FCL 3PL
+    # 2. Lọc đơn siêu trường siêu trọng >= xe lớn nhất -> Pool thuê ngoài FCL 3PL
     max_veh_w = float(pd.to_numeric(df_fleet["MAX_WEIGHT_KG"], errors="coerce").max())
     max_veh_v = float(pd.to_numeric(df_fleet["MAX_VOLUME_M3"], errors="coerce").max())
 
     is_oversize = (df["TOTAL_WEIGHT_KG"] >= max_veh_w) | (df["TOTAL_VOLUME_M3"] >= max_veh_v)
     fcl_3pl_df = df[is_oversize].copy()
-    fcl_3pl_df["FCL_REASON"] = f"Vượt tải xe lớn nhất ({max_veh_w:,.0f} kg / {max_veh_v:,.1f} m³)"
+    fcl_3pl_df["FCL_REASON"] = f"Siêu trường siêu trọng (>= {max_veh_w:,.0f} kg hoặc {max_veh_v:,.1f} m³)"
     normal_df = df[~is_oversize].copy().reset_index(drop=True)
 
-    # 2. TÁCH ĐƠN HARDCORE & FLEXIBLE
+    # 3 & 5. Phân chia Hardcore & Flexible theo tỷ trọng ngược + Bearing Angle <= 45 độ
     parsed_info = normal_df["SHIFT"].apply(lambda x: parse_order_time_window(x, t0, shift_ranges))
     normal_df["IS_HARD_TW"]   = [p["is_hard"] for p in parsed_info]
     normal_df["TW_START_MIN"] = [p["start_min"] for p in parsed_info]
@@ -228,7 +224,6 @@ def step1_allocate_orders_to_shifts(
     pct_flex_s2 = pct_hard_s1
     n_flex_s1 = int(round(len(flex_df) * pct_flex_s1))
 
-    # 3. POLAR BEARING ANGLE: Góc <= 45 độ so với đơn Hardcore Ca Sáng
     s1_bearings = hard_s1["BEARING_DEG"].tolist()
     min_angle_diffs = []
     is_convenient = []
@@ -265,7 +260,7 @@ def step1_allocate_orders_to_shifts(
     summary_stats = [
         {
             "Ca Làm Việc": s1_name,
-            "Range Phút (T0=0)": f"({s1_range['start_min']}, {s1_range['end_min']})",
+            "Khung Giờ Ca": s1_range["raw_window"],
             "Đơn Hardcore": len(hard_s1),
             "% Hardcore": round(pct_hard_s1 * 100, 1),
             "Đơn Flexible Bù": len(flex_s1),
@@ -276,7 +271,7 @@ def step1_allocate_orders_to_shifts(
         },
         {
             "Ca Làm Việc": s2_name,
-            "Range Phút (T0=0)": f"({s2_range['start_min']}, {s2_range['end_min']})",
+            "Khung Giờ Ca": s2_range["raw_window"],
             "Đơn Hardcore": len(hard_s2),
             "% Hardcore": round(pct_hard_s2 * 100, 1),
             "Đơn Flexible Bù": len(flex_s2),
@@ -306,10 +301,9 @@ def render_step1_shift_allocation(df_orders: pd.DataFrame, df_fleet: pd.DataFram
 
     fcl_df = result["fcl_3pl_pool"]
     if not fcl_df.empty:
-        st.warning(f"🚛 **Phát hiện {len(fcl_df)} đơn Siêu trường siêu trọng** — đã đẩy thẳng sang **Pool Thuê Ngoài FCL 3PL**:")
+        st.warning(f"🚛 **Pool Thuê Ngoài FCL 3PL ({len(fcl_df)} đơn siêu trường siêu trọng):**")
         st.dataframe(fcl_df[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "FCL_REASON"]], use_container_width=True, hide_index=True)
 
-    st.markdown("**📊 Bảng cân bằng tỷ trọng & phân bổ đơn hàng theo ca:**")
     st.dataframe(result["summary_df"], use_container_width=True, hide_index=True)
 
     s1_name, s2_name = result["shift_1_name"], result["shift_2_name"]
@@ -325,28 +319,9 @@ def render_step1_shift_allocation(df_orders: pd.DataFrame, df_fleet: pd.DataFram
     with tab_s2:
         st.dataframe(p2[show_cols], use_container_width=True, hide_index=True)
 
-    out_dir = "output_routing"
-    os.makedirs(out_dir, exist_ok=True)
-    xlsx_path = os.path.join(out_dir, "STEP1_POOLS_BY_SHIFT.xlsx")
-    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-        result["summary_df"].to_excel(writer, sheet_name="TONG_HOP_CA", index=False)
-        p1.to_excel(writer, sheet_name="POOL_CA_1", index=False)
-        p2.to_excel(writer, sheet_name="POOL_CA_2", index=False)
-        if not fcl_df.empty:
-            fcl_df.to_excel(writer, sheet_name="POOL_FCL_3PL", index=False)
-
-    with open(xlsx_path, "rb") as f:
-        st.download_button(
-            label="⬇️ Tải Output Bước 1 (STEP1_POOLS_BY_SHIFT.xlsx)",
-            data=f,
-            file_name="STEP1_POOLS_BY_SHIFT.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="dl_step1_pools"
-        )
-
 
 # ----------------------------------------------------------------------------
-# BƯỚC 2: K-MEDOIDS + PHA 1 OR-TOOLS (HARDCORE) + PHA 2 INSERTION (FLEXIBLE)
+# BƯỚC 2: ĐÚNG QUY TRÌNH NGHIỆP VỤ (K-MEDOIDS -> CLARKE-WRIGHT HARDCORE -> INSERTION FLEXIBLE)
 # ----------------------------------------------------------------------------
 def run_kmedoids_precomputed(dist_matrix: np.ndarray, k: int, max_iter: int = 50, seed: int = 42) -> np.ndarray:
     n = dist_matrix.shape[0]
@@ -373,19 +348,21 @@ def run_kmedoids_precomputed(dist_matrix: np.ndarray, k: int, max_iter: int = 50
 
     return np.argmin(dist_matrix[:, medoids], axis=1)
 
-def _eval_route_metrics(
+def simulate_route_strict(
     order_indices: list,
     orders_df: pd.DataFrame,
     dist_km: np.ndarray,
     arc_tf: np.ndarray,
     base_spd_kmh: float,
     service_time_min: int,
-    horizon_min: int,
-    allow_overtime_min: int = 15
+    shift_end_min: int
 ):
-    """Đánh giá đầy đủ quãng đường, thời gian, lịch trình và Slack Time (Bi - Ti) của một tuyến."""
+    """
+    Kiểm tra tính khả thi NGHIÊM NGẶT (TUYỆT ĐỐI KHÔNG TRỄ GIỜ: Ti <= Bi).
+    Trả về: (is_feasible, total_dist_km, depart_min, return_min, rep_slack_min, stops_timeline)
+    """
     if not order_indices:
-        return True, 0.0, 0, 999999, 0, []
+        return True, 0.0, 0, 0, 999999, []
 
     nodes = [i + 1 for i in order_indices]
     first_row = orders_df.iloc[order_indices[0]]
@@ -396,15 +373,15 @@ def _eval_route_metrics(
     curr_time = depart_depot
     prev_node = 0
     total_dist = 0.0
-    min_slack = 999999
-    total_delay = 0
-    stops_detail = []
+    rep_slack = 999999
+    stops_timeline = []
 
     for ord_idx in order_indices:
         node_idx = ord_idx + 1
         row = orders_df.iloc[ord_idx]
         d_leg = dist_km[prev_node, node_idx]
         total_dist += d_leg
+
         eff_spd = max(12.0, base_spd_kmh / arc_tf[prev_node, node_idx])
         travel_m = int(math.ceil((d_leg / eff_spd) * 60.0))
 
@@ -413,19 +390,17 @@ def _eval_route_metrics(
         tw_e = int(row["TW_END_MIN"])
         start_svc = max(arr_min, tw_s)
 
+        # Slack(Vi) = Bi - Ti. Quá giờ Bi (Slack < 0) -> LOẠI NGAY LẬP TỨC!
         slack_vi = tw_e - start_svc
-        if slack_vi < -allow_overtime_min:
+        if slack_vi < 0:
             return False, 0.0, 0, 0, 0, []
 
-        delay_vi = max(0, start_svc - tw_e)
-        min_slack = min(min_slack, max(0, slack_vi))
-        total_delay += delay_vi
-
-        stops_detail.append({
+        rep_slack = min(rep_slack, slack_vi)
+        stops_timeline.append({
             "ord_idx": ord_idx,
             "arr_min": start_svc,
-            "slack_vi": max(0, slack_vi),
-            "delay_vi": delay_vi
+            "wait_min": max(0, tw_s - arr_min),
+            "slack_vi": slack_vi
         })
 
         curr_time = start_svc + int(service_time_min)
@@ -434,21 +409,49 @@ def _eval_route_metrics(
     d_back = dist_km[prev_node, 0]
     total_dist += d_back
     eff_spd_back = max(12.0, base_spd_kmh / arc_tf[prev_node, 0])
-    end_arr_min = curr_time + int(math.ceil((d_back / eff_spd_back) * 60.0))
+    return_min = curr_time + int(math.ceil((d_back / eff_spd_back) * 60.0))
 
-    if end_arr_min > horizon_min + allow_overtime_min:
+    if return_min > shift_end_min:
         return False, 0.0, 0, 0, 0, []
 
-    return True, round(total_dist, 2), end_arr_min, (0 if min_slack == 999999 else min_slack), total_delay, stops_detail
+    return True, round(total_dist, 2), depart_depot, return_min, (0 if rep_slack == 999999 else rep_slack), stops_timeline
 
-def solve_morning_vrp_two_phase(
+def two_opt_strict(
+    order_indices: list,
+    orders_df: pd.DataFrame,
+    dist_km: np.ndarray,
+    arc_tf: np.ndarray,
+    base_spd_kmh: float,
+    service_time_min: int,
+    shift_end_min: int
+) -> list:
+    if len(order_indices) < 3:
+        return order_indices
+    best = list(order_indices)
+    ok, best_dist, _, _, _, _ = simulate_route_strict(best, orders_df, dist_km, arc_tf, base_spd_kmh, service_time_min, shift_end_min)
+    if not ok:
+        return best
+
+    improved = True
+    while improved:
+        improved = False
+        for i in range(len(best) - 1):
+            for j in range(i + 1, len(best)):
+                cand = best[:i] + best[i:j+1][::-1] + best[j+1:]
+                ok_c, cand_dist, _, _, _, _ = simulate_route_strict(cand, orders_df, dist_km, arc_tf, base_spd_kmh, service_time_min, shift_end_min)
+                if ok_c and cand_dist + 1e-6 < best_dist:
+                    best = cand
+                    best_dist = cand_dist
+                    improved = True
+    return best
+
+def solve_morning_exact_business_logic(
     df_morning_orders: pd.DataFrame,
     df_fleet: pd.DataFrame,
     df_warehouse: pd.DataFrame,
     pre_routing_cfg: dict,
-    service_time_min: int = 8,
-    allow_overtime_min: int = 15,
-    penalty_cost: int = 10_000_000
+    t0_abs_min: int,
+    service_time_min: int = 8
 ) -> dict:
     depot = df_warehouse.iloc[0]
     depot_lat = float(depot["LAT"]) if pd.notna(depot.get("LAT")) else 21.0285
@@ -469,20 +472,7 @@ def solve_morning_vrp_two_phase(
     speed_matrix = pre_routing_cfg.get("fleet_speed_matrix", [])
     speed_lookup = {str(r["ID_VEHICLE"]): float(r.get("SPD_CORE", 32.0)) for r in speed_matrix}
 
-    # 1. TÍNH K_OPTIMAL & PHÂN CỤM K-MEDOIDS TOÀN BỘ POOL CA SÁNG
-    avg_w = max(1.0, float(fleet["MAX_WEIGHT_KG"].mean()))
-    avg_v = max(0.1, float(fleet["MAX_VOLUME_M3"].mean()))
-    k_cap = max(orders["TOTAL_WEIGHT_KG"].sum() / avg_w, orders["TOTAL_VOLUME_M3"].sum() / avg_v)
-
-    # K_time tính theo số cụm thời gian thực tế (ước lượng theo tổng thời gian giao hàng / độ dài ca)
-    s1_start_min = int(orders["TW_START_MIN"].min()) if num_orders > 0 else 0
-    s1_end_min = int(orders["TW_END_MIN"].max()) if num_orders > 0 else 240
-    shift_dur_min = max(120, s1_end_min - s1_start_min)
-    est_total_min = num_orders * (service_time_min + 12)
-    k_time = max(1, math.ceil(est_total_min / (shift_dur_min * 0.85)))
-
-    k_optimal = max(1, min(int(math.ceil(max(k_cap, k_time) * 1.1)), num_vehicles))
-
+    # Ma trận khoảng cách thực tế & hệ số cung đường (k_i + k_j)/2
     num_nodes = num_orders + 1
     node_lats = [depot_lat] + orders["LAT"].tolist()
     node_lngs = [depot_lng] + orders["LNG"].tolist()
@@ -496,250 +486,275 @@ def solve_morning_vrp_two_phase(
                 dist_km[i, j] = haversine_km(node_lats[i], node_lngs[i], node_lats[j], node_lngs[j])
                 arc_tf[i, j]  = (node_tf[i] + node_tf[j]) / 2.0
 
-    dist_orders_only = dist_km[1:, 1:]
-    cluster_labels = run_kmedoids_precomputed(dist_orders_only, k_optimal)
-    orders["CLUSTER_ID"] = [int(c) for c in cluster_labels]
+    # ------------------------------------------------------------------------
+    # BƯỚC A: TÍNH K_OPTIMAL & PHÂN CỤM K-MEDOIDS + CẮT LÁT QUÁ TẢI (A > B)
+    # ------------------------------------------------------------------------
+    avg_w = max(1.0, float(fleet["MAX_WEIGHT_KG"].mean()))
+    avg_v = max(0.1, float(fleet["MAX_VOLUME_M3"].mean()))
+    k_cap = max(orders["TOTAL_WEIGHT_KG"].sum() / avg_w, orders["TOTAL_VOLUME_M3"].sum() / avg_v)
 
-    # Gán xe lý tưởng ưu tiên theo vùng (Nội thành cũ -> Xe máy/Van nhỏ; Nội thành mới -> Xe máy + Van + Tải nhẹ; Đi tỉnh -> Xe tải)
-    def get_ranked_vehicles_for_zone(zone_name: str, req_w: float, req_v: float, req_d: float) -> list:
+    hard_sub = orders[orders["IS_HARD_TW"]]
+    events = []
+    for _, r in hard_sub.iterrows():
+        events.append((int(r["TW_START_MIN"]), 1))
+        events.append((int(r["TW_END_MIN"]), -1))
+    events.sort(key=lambda x: (x[0], x[1]))
+    curr_ov, k_time = 0, 1
+    for _, d_ev in events:
+        curr_ov += d_ev
+        k_time = max(k_time, curr_ov)
+
+    k_optimal = max(1, min(int(math.ceil(max(k_cap, k_time) * 1.1)), num_vehicles))
+    dist_orders_only = dist_km[1:, 1:]
+    orders["CLUSTER_ID"] = [int(c) for c in run_kmedoids_precomputed(dist_orders_only, k_optimal)]
+
+    def get_zone_ideal_fleet(zone_name: str) -> pd.DataFrame:
         z_low = zone_name.lower()
-        candidates = []
+        if "cũ" in z_low:
+            sub = fleet[fleet["MAX_WEIGHT_KG"] <= 800]
+            return sub if not sub.empty else fleet.nsmallest(max(1, len(fleet) // 2), "MAX_WEIGHT_KG")
+        elif "tỉnh" in z_low:
+            sub = fleet[fleet["MAX_WEIGHT_KG"] >= 1500]
+            return sub if not sub.empty else fleet.nlargest(max(1, len(fleet) // 2), "MAX_WEIGHT_KG")
+        else:
+            return fleet
+
+    # Cắt lát cụm quá tải (A > B)
+    next_cid = int(orders["CLUSTER_ID"].max()) + 1 if num_orders > 0 else 1
+    for _ in range(5):
+        split_flag = False
+        for cid in sorted(orders["CLUSTER_ID"].unique()):
+            idxs = orders.index[orders["CLUSTER_ID"] == cid].tolist()
+            if len(idxs) <= 1:
+                continue
+            sub_df = orders.loc[idxs]
+            dom_z = sub_df["AREA_ZONE"].mode().iloc[0]
+            ideal_f = get_zone_ideal_fleet(dom_z)
+            if sub_df["TOTAL_WEIGHT_KG"].sum() > ideal_f["MAX_WEIGHT_KG"].max() or sub_df["TOTAL_VOLUME_M3"].sum() > ideal_f["MAX_VOLUME_M3"].max():
+                sub_labels = run_kmedoids_precomputed(dist_orders_only[np.ix_(idxs, idxs)], 2, seed=42 + cid)
+                if len(set(sub_labels)) > 1:
+                    for li, gi in enumerate(idxs):
+                        if sub_labels[li] == 1:
+                            orders.at[gi, "CLUSTER_ID"] = next_cid
+                    next_cid += 1
+                    split_flag = True
+        if not split_flag:
+            break
+
+    cid_map = {old_c: new_c for new_c, old_c in enumerate(sorted(orders["CLUSTER_ID"].unique()))}
+    orders["CLUSTER_ID"] = orders["CLUSTER_ID"].map(cid_map)
+
+    shift_end_min = int(orders["TW_END_MIN"].max()) if num_orders > 0 else 240
+
+    # ------------------------------------------------------------------------
+    # BƯỚC B (BƯỚC 6 NGHIỆP VỤ): CLARKE-WRIGHT SAVINGS + 2-OPT CHO ĐƠN HARDCORE TRƯỚC
+    # ------------------------------------------------------------------------
+    base_hardcore_routes = []
+    unassigned_pool = []
+
+    for cid, grp in orders.groupby("CLUSTER_ID"):
+        hard_grp = grp[grp["IS_HARD_TW"]]
+        if hard_grp.empty:
+            continue
+
+        dom_z = grp["AREA_ZONE"].mode().iloc[0]
+        ideal_f = get_zone_ideal_fleet(dom_z)
+        cap_w = float(ideal_f["MAX_WEIGHT_KG"].max())
+        cap_v = float(ideal_f["MAX_VOLUME_M3"].max())
+        cap_d = float(ideal_f["MAX_DISTANCE"].max())
+        slowest_spd = max(15.0, min(speed_lookup.get(str(vid), 28.0) for vid in ideal_f["ID_VEHICLE"]))
+
+        h_idxs = hard_grp.index.tolist()
+        routes = {}
+        idx_to_rid = {}
+        for i_ord in h_idxs:
+            ok, _, _, _, rep_sl, _ = simulate_route_strict([i_ord], orders, dist_km, arc_tf, slowest_spd, service_time_min, shift_end_min)
+            if ok:
+                routes[i_ord] = {"seq": [i_ord], "rep_slack": rep_sl}
+                idx_to_rid[i_ord] = i_ord
+            else:
+                unassigned_pool.append((i_ord, "Đơn Hardcore vượt khung giờ / Max Distance -> Đẩy Pool 3PL GHTK"))
+
+        valid_h = list(routes.keys())
+        savings = []
+        for a in range(len(valid_h)):
+            for b in range(a + 1, len(valid_h)):
+                u, v = valid_h[a], valid_h[b]
+                s_val = dist_km[0, u + 1] + dist_km[0, v + 1] - dist_km[u + 1, v + 1]
+                savings.append((s_val, u, v))
+        savings.sort(key=lambda x: x[0], reverse=True)
+
+        for _, u, v in savings:
+            ru_id = idx_to_rid[u]
+            rv_id = idx_to_rid[v]
+            if ru_id == rv_id:
+                continue
+            ru = routes[ru_id]
+            rv = routes[rv_id]
+
+            merged_seq = None
+            if ru["seq"][-1] == u and rv["seq"][0] == v:
+                merged_seq = ru["seq"] + rv["seq"]
+            elif rv["seq"][-1] == v and ru["seq"][0] == u:
+                merged_seq = rv["seq"] + ru["seq"]
+
+            if merged_seq is not None:
+                mw = sum(float(orders.loc[x, "TOTAL_WEIGHT_KG"]) for x in merged_seq)
+                mv = sum(float(orders.loc[x, "TOTAL_VOLUME_M3"]) for x in merged_seq)
+                if mw <= cap_w and mv <= cap_v:
+                    ok_m, md, _, _, new_slack, _ = simulate_route_strict(merged_seq, orders, dist_km, arc_tf, slowest_spd, service_time_min, shift_end_min)
+                    prev_min_slack = min(ru["rep_slack"], rv["rep_slack"])
+                    if ok_m and md <= cap_d and new_slack >= min(prev_min_slack, 15):
+                        routes[ru_id] = {"seq": merged_seq, "rep_slack": new_slack}
+                        del routes[rv_id]
+                        for x in merged_seq:
+                            idx_to_rid[x] = ru_id
+
+        for r_info in routes.values():
+            opt_seq = two_opt_strict(r_info["seq"], orders, dist_km, arc_tf, slowest_spd, service_time_min, shift_end_min)
+            _, _, _, _, final_sl, _ = simulate_route_strict(opt_seq, orders, dist_km, arc_tf, slowest_spd, service_time_min, shift_end_min)
+            base_hardcore_routes.append({
+                "cluster_id": cid,
+                "zone": dom_z,
+                "seq": opt_seq,
+                "rep_slack": final_sl
+            })
+
+    # ------------------------------------------------------------------------
+    # BƯỚC C: GÁN XE THẬT CHO TUYẾN CƠ SỞ (ƯU TIÊN SLACK NHỎ NHẤT + XE NHỎ NHẤT KHẢ THI)
+    # ------------------------------------------------------------------------
+    base_hardcore_routes.sort(key=lambda r: (r["rep_slack"], 0 if "cũ" in r["zone"].lower() else 1))
+
+    used_vehicles = set()
+    assigned_vehicle_routes = []
+
+    def rank_vehicles_smallest_first(zone_name: str, req_w: float, req_v: float) -> list:
+        z_low = zone_name.lower()
+        cands = []
         for v_idx in range(num_vehicles):
+            if v_idx in used_vehicles:
+                continue
             mw = float(fleet.loc[v_idx, "MAX_WEIGHT_KG"])
             mv = float(fleet.loc[v_idx, "MAX_VOLUME_M3"])
-            md = float(fleet.loc[v_idx, "MAX_DISTANCE"])
-            if mw >= req_w and mv >= req_v and md >= req_d:
+            if mw >= req_w and mv >= req_v:
                 t_name = str(fleet.loc[v_idx, "TRUCK"]).lower()
-                is_bike_or_van = ("máy" in t_name) or ("bike" in t_name) or ("van" in t_name) or (mw <= 800)
-                if "cũ" in z_low:
-                    zone_bonus = 0 if is_bike_or_van else 1
-                elif "tỉnh" in z_low:
-                    zone_bonus = 0 if not is_bike_or_van else 1
-                else:
-                    zone_bonus = 0 if is_bike_or_van else 0
-                candidates.append((zone_bonus, mw, float(fleet.loc[v_idx, "FIXED_COST"]), v_idx))
-        candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-        return [c[3] for c in candidates]
+                is_small = ("máy" in t_name) or ("bike" in t_name) or ("van" in t_name) or (mw <= 800)
+                z_prio = 0 if ("cũ" in z_low and is_small) else (1 if "cũ" in z_low else 0)
+                cands.append((z_prio, mw, mv, float(fleet.loc[v_idx, "FIXED_COST"]), v_idx))
+        cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        return [c[4] for c in cands]
 
-    cluster_ideal_str = {}
-    for cid, grp in orders.groupby("CLUSTER_ID"):
-        dom_zone = grp["AREA_ZONE"].mode().iloc[0]
-        ranked_v = get_ranked_vehicles_for_zone(dom_zone, grp["TOTAL_WEIGHT_KG"].max(), grp["TOTAL_VOLUME_M3"].max(), 10.0)
-        top_ids = [str(fleet.loc[v, "ID_VEHICLE"]) for v in ranked_v[:4]]
-        cluster_ideal_str[cid] = ", ".join(top_ids) if top_ids else "Tất cả đội xe"
-    orders["IDEAL_VEHICLE_IDS"] = orders["CLUSTER_ID"].map(cluster_ideal_str)
-
-    # ========================================================================
-    # PHA 1: GIẢI TUYẾN CƠ SỞ CHO ĐƠN HARDCORE BẰNG GOOGLE OR-TOOLS (SAVINGS + 2-OPT)
-    # ========================================================================
-    hard_indices = orders.index[orders["IS_HARD_TW"]].tolist()
-    flex_indices = orders.index[~orders["IS_HARD_TW"]].tolist()
-
-    # Sắp xếp đơn Flexible theo góc phương vị (Bearing Angle) tiện đường để chèn ở Pha 2
-    if "MIN_BEARING_DIFF" in orders.columns:
-        flex_indices.sort(key=lambda idx: (float(orders.loc[idx, "MIN_BEARING_DIFF"]), -float(orders.loc[idx, "TOTAL_WEIGHT_KG"])))
-
-    active_routes = []  # list of dict: {"v_idx": int, "order_indices": list}
-    used_vehicles = set()
-    unassigned_orders = []
-
-    if hard_indices:
-        n_hard = len(hard_indices)
-        h_nodes = n_hard + 1
-        h_map = [0] + [idx + 1 for idx in hard_indices]
-
-        manager = pywrapcp.RoutingIndexManager(h_nodes, num_vehicles, 0)
-        routing = pywrapcp.RoutingModel(manager)
-
-        def h_dist_cb(from_i, to_i):
-            fn = h_map[manager.IndexToNode(from_i)]
-            tn = h_map[manager.IndexToNode(to_i)]
-            return int(round(dist_km[fn, tn] * 1000))
-
-        h_dist_idx = routing.RegisterTransitCallback(h_dist_cb)
-        routing.SetArcCostEvaluatorOfAllVehicles(h_dist_idx)
-
-        for v_idx in range(num_vehicles):
-            routing.SetFixedCostOfVehicle(int(fleet.loc[v_idx, "FIXED_COST"]), v_idx)
-
-        max_d_m = [int(round(float(d) * 1000)) for d in fleet["MAX_DISTANCE"]]
-        routing.AddDimensionWithVehicleCapacity(h_dist_idx, 0, max_d_m, True, "Distance")
-
-        h_w = [0] + [int(round(float(orders.loc[idx, "TOTAL_WEIGHT_KG"]) * 100)) for idx in hard_indices]
-        h_v = [0] + [int(round(float(orders.loc[idx, "TOTAL_VOLUME_M3"]) * 10000)) for idx in hard_indices]
-        w_cb = routing.RegisterUnaryTransitCallback(lambda idx: h_w[manager.IndexToNode(idx)])
-        v_cb = routing.RegisterUnaryTransitCallback(lambda idx: h_v[manager.IndexToNode(idx)])
-
-        routing.AddDimensionWithVehicleCapacity(w_cb, 0, [int(round(float(w) * 100)) for w in fleet["MAX_WEIGHT_KG"]], True, "Weight")
-        routing.AddDimensionWithVehicleCapacity(v_cb, 0, [int(round(float(v) * 10000)) for v in fleet["MAX_VOLUME_M3"]], True, "Volume")
-
-        for local_i in range(n_hard):
-            routing.AddDisjunction([manager.NodeToIndex(local_i + 1)], int(penalty_cost))
-
-        h_time_cbs = []
-        for v_idx in range(num_vehicles):
+    for br in base_hardcore_routes:
+        seq = br["seq"]
+        rw = sum(float(orders.loc[x, "TOTAL_WEIGHT_KG"]) for x in seq)
+        rv = sum(float(orders.loc[x, "TOTAL_VOLUME_M3"]) for x in seq)
+        cands = rank_vehicles_smallest_first(br["zone"], rw, rv)
+        chosen_v = None
+        for v_idx in cands:
             vid = str(fleet.loc[v_idx, "ID_VEHICLE"])
             spd = max(12.0, speed_lookup.get(vid, 32.0))
+            ok, rd, _, _, _, _ = simulate_route_strict(seq, orders, dist_km, arc_tf, spd, service_time_min, shift_end_min)
+            if ok and rd <= float(fleet.loc[v_idx, "MAX_DISTANCE"]):
+                chosen_v = v_idx
+                break
 
-            def make_ht_cb(s):
-                def t_cb(fi, ti):
-                    fn = h_map[manager.IndexToNode(fi)]
-                    tn = h_map[manager.IndexToNode(ti)]
-                    eff = max(12.0, s / arc_tf[fn, tn])
-                    tm = int(math.ceil((dist_km[fn, tn] / eff) * 60.0))
-                    sm = int(service_time_min) if fn != 0 else 0
-                    return tm + sm
-                return t_cb
-
-            h_time_cbs.append(routing.RegisterTransitCallback(make_ht_cb(spd)))
-
-        horizon_h = s1_end_min + allow_overtime_min
-        routing.AddDimensionWithVehicleTransits(h_time_cbs, horizon_h, horizon_h, False, "Time")
-        t_dim = routing.GetDimensionOrDie("Time")
-
-        for local_i, ord_idx in enumerate(hard_indices):
-            r_idx = manager.NodeToIndex(local_i + 1)
-            tw_s = int(orders.loc[ord_idx, "TW_START_MIN"])
-            tw_e = int(orders.loc[ord_idx, "TW_END_MIN"])
-            t_dim.CumulVar(r_idx).SetRange(max(0, tw_s), max(tw_s + 15, tw_e + allow_overtime_min))
-
-        for v_idx in range(num_vehicles):
-            t_dim.CumulVar(routing.Start(v_idx)).SetRange(0, horizon_h)
-            t_dim.CumulVar(routing.End(v_idx)).SetRange(0, horizon_h)
-
-        sp = pywrapcp.DefaultRoutingSearchParameters()
-        sp.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.SAVINGS
-        sp.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GREEDY_DESCENT
-        sp.time_limit.FromSeconds(5)
-
-        sol = routing.SolveWithParameters(sp)
-        if sol:
-            for local_i, ord_idx in enumerate(hard_indices):
-                r_idx = manager.NodeToIndex(local_i + 1)
-                if sol.Value(routing.NextVar(r_idx)) == r_idx:
-                    unassigned_orders.append((ord_idx, "Đơn Hardcore quá ngặt nghèo khung giờ / quãng đường"))
-
-            raw_hard_routes = []
-            for v_idx in range(num_vehicles):
-                idx = routing.Start(v_idx)
-                seq = []
-                while not routing.IsEnd(idx):
-                    n_local = manager.IndexToNode(idx)
-                    if n_local > 0:
-                        seq.append(hard_indices[n_local - 1])
-                    idx = sol.Value(routing.NextVar(idx))
-                if seq:
-                    raw_hard_routes.append(seq)
-
-            # Gán xe nhỏ nhất khả thi (ưu tiên xe máy/van cho nội thành cũ) theo thứ tự tuyến gấp nhất
-            for seq in raw_hard_routes:
-                tot_w = sum(float(orders.loc[i, "TOTAL_WEIGHT_KG"]) for i in seq)
-                tot_v = sum(float(orders.loc[i, "TOTAL_VOLUME_M3"]) for i in seq)
-                dom_z = orders.loc[seq, "AREA_ZONE"].mode().iloc[0]
-                ranked_vehs = get_ranked_vehicles_for_zone(dom_z, tot_w, tot_v, 5.0)
-                chosen_v = None
-                for cand_v in ranked_vehs:
-                    if cand_v not in used_vehicles:
-                        vid = str(fleet.loc[cand_v, "ID_VEHICLE"])
-                        spd = max(12.0, speed_lookup.get(vid, 32.0))
-                        ok, dist_r, _, _, _, _ = _eval_route_metrics(
-                            seq, orders, dist_km, arc_tf, spd, service_time_min, s1_end_min, allow_overtime_min
-                        )
-                        if ok and dist_r <= float(fleet.loc[cand_v, "MAX_DISTANCE"]):
-                            chosen_v = cand_v
-                            break
-                if chosen_v is not None:
-                    used_vehicles.add(chosen_v)
-                    active_routes.append({"v_idx": chosen_v, "order_indices": seq})
-                else:
-                    for oi in seq:
-                        unassigned_orders.append((oi, "Không đủ xe nhà phù hợp khung giờ Hardcore"))
+        if chosen_v is not None:
+            used_vehicles.add(chosen_v)
+            assigned_vehicle_routes.append({
+                "v_idx": chosen_v,
+                "zone": br["zone"],
+                "seq": seq,
+                "hard_count": len(seq)
+            })
         else:
-            for oi in hard_indices:
-                unassigned_orders.append((oi, "Không tìm thấy lịch trình Hardcore khả thi"))
+            for x in seq:
+                unassigned_pool.append((x, "Hết xe nhà khả thi cho tuyến Hardcore -> Đẩy Pool 3PL GHTK"))
 
-    # ========================================================================
-    # PHA 2: BEST-FIT INSERTION ĐƠN FLEXIBLE VÀO XE ĐANG CHẠY & MỞ THÊM XE RẢNH (XE MÁY/VAN)
-    # ========================================================================
-    for ord_idx in flex_indices:
-        w_i = float(orders.loc[ord_idx, "TOTAL_WEIGHT_KG"])
-        v_i = float(orders.loc[ord_idx, "TOTAL_VOLUME_M3"])
+    # ------------------------------------------------------------------------
+    # BƯỚC D (BƯỚC 7 NGHIỆP VỤ): INSERTION N+1 ĐƠN FLEXIBLE VÀO TUYẾN CƠ SỞ (90-95% HẠN MỨC)
+    # ------------------------------------------------------------------------
+    flex_idxs = orders.index[~orders["IS_HARD_TW"]].tolist()
+    if "MIN_BEARING_DIFF" in orders.columns:
+        flex_idxs.sort(key=lambda idx: (float(orders.loc[idx, "MIN_BEARING_DIFF"]), -float(orders.loc[idx, "TOTAL_WEIGHT_KG"])))
 
-        best_route_pos = None
+    for f_idx in flex_idxs:
+        fw = float(orders.loc[f_idx, "TOTAL_WEIGHT_KG"])
+        fv = float(orders.loc[f_idx, "TOTAL_VOLUME_M3"])
+
+        best_target = None
         best_extra_km = float("inf")
 
-        # 2A. Thử chèn vào các xe đang có tuyến (lấp đầy tới 95% tải/quãng đường/thời gian)
-        for r_idx, r_obj in enumerate(active_routes):
-            v_idx = r_obj["v_idx"]
-            cur_seq = r_obj["order_indices"]
-            max_w = float(fleet.loc[v_idx, "MAX_WEIGHT_KG"]) * 0.95
-            max_v = float(fleet.loc[v_idx, "MAX_VOLUME_M3"]) * 0.95
-            max_d = float(fleet.loc[v_idx, "MAX_DISTANCE"]) * 0.95
+        # 1. Thử chèn vào N+1 vị trí của các xe đang có tuyến (giới hạn lấp đầy 95%)
+        for r_i, ar in enumerate(assigned_vehicle_routes):
+            v_idx = ar["v_idx"]
+            cur_seq = ar["seq"]
+            cap_w95 = float(fleet.loc[v_idx, "MAX_WEIGHT_KG"]) * 0.95
+            cap_v95 = float(fleet.loc[v_idx, "MAX_VOLUME_M3"]) * 0.95
+            cap_d95 = float(fleet.loc[v_idx, "MAX_DISTANCE"]) * 0.95
 
             cur_w = sum(float(orders.loc[x, "TOTAL_WEIGHT_KG"]) for x in cur_seq)
             cur_v = sum(float(orders.loc[x, "TOTAL_VOLUME_M3"]) for x in cur_seq)
-            if cur_w + w_i > max_w or cur_v + v_i > max_v:
+            if cur_w + fw > cap_w95 or cur_v + fv > cap_v95:
                 continue
 
             vid = str(fleet.loc[v_idx, "ID_VEHICLE"])
             spd = max(12.0, speed_lookup.get(vid, 32.0))
-            _, base_d, _, _, _, _ = _eval_route_metrics(
-                cur_seq, orders, dist_km, arc_tf, spd, service_time_min, s1_end_min, allow_overtime_min
-            )
+            _, base_d, _, _, _, _ = simulate_route_strict(cur_seq, orders, dist_km, arc_tf, spd, service_time_min, shift_end_min)
 
             for pos in range(len(cur_seq) + 1):
-                cand_seq = cur_seq[:pos] + [ord_idx] + cur_seq[pos:]
-                ok, cand_d, _, _, _, _ = _eval_route_metrics(
-                    cand_seq, orders, dist_km, arc_tf, spd, service_time_min, s1_end_min, allow_overtime_min
-                )
-                if ok and cand_d <= max_d:
+                cand_seq = cur_seq[:pos] + [f_idx] + cur_seq[pos:]
+                ok_ins, cand_d, _, _, _, _ = simulate_route_strict(cand_seq, orders, dist_km, arc_tf, spd, service_time_min, shift_end_min)
+                if ok_ins and cand_d <= cap_d95:
                     extra_km = cand_d - base_d
                     if extra_km < best_extra_km:
                         best_extra_km = extra_km
-                        best_route_pos = (r_idx, cand_seq)
+                        best_target = (r_i, cand_seq)
 
-        if best_route_pos is not None:
-            r_idx, new_seq = best_route_pos
-            active_routes[r_idx]["order_indices"] = new_seq
+        if best_target is not None:
+            r_i, new_seq = best_target
+            assigned_vehicle_routes[r_i]["seq"] = new_seq
             continue
 
-        # 2B. Nếu các xe đang chạy đã đầy -> Mở thêm xe rảnh trong kho (ưu tiên xe máy / xe nhỏ nhất!)
-        dom_z = str(orders.loc[ord_idx, "AREA_ZONE"])
-        rt_d = dist_km[0, ord_idx + 1] * 2.0
-        ranked_idle = get_ranked_vehicles_for_zone(dom_z, w_i, v_i, rt_d)
-        opened_new = False
-        for cand_v in ranked_idle:
-            if cand_v in used_vehicles:
-                continue
-            vid = str(fleet.loc[cand_v, "ID_VEHICLE"])
+        # 2. Nếu tuyến đang chạy đã chạm 95% hoặc hết thời gian ca -> Mở xe rảnh nhỏ nhất phù hợp
+        f_zone = str(orders.loc[f_idx, "AREA_ZONE"])
+        idle_cands = rank_vehicles_smallest_first(f_zone, fw, fv)
+        opened = False
+        for v_idx in idle_cands:
+            vid = str(fleet.loc[v_idx, "ID_VEHICLE"])
             spd = max(12.0, speed_lookup.get(vid, 32.0))
-            ok, cand_d, _, _, _, _ = _eval_route_metrics(
-                [ord_idx], orders, dist_km, arc_tf, spd, service_time_min, s1_end_min, allow_overtime_min
-            )
-            if ok and cand_d <= float(fleet.loc[cand_v, "MAX_DISTANCE"]):
-                used_vehicles.add(cand_v)
-                active_routes.append({"v_idx": cand_v, "order_indices": [ord_idx]})
-                opened_new = True
+            ok_new, new_d, _, _, _, _ = simulate_route_strict([f_idx], orders, dist_km, arc_tf, spd, service_time_min, shift_end_min)
+            if ok_new and new_d <= float(fleet.loc[v_idx, "MAX_DISTANCE"]):
+                used_vehicles.add(v_idx)
+                assigned_vehicle_routes.append({
+                    "v_idx": v_idx,
+                    "zone": f_zone,
+                    "seq": [f_idx],
+                    "hard_count": 0
+                })
+                opened = True
                 break
 
-        if not opened_new:
-            unassigned_orders.append((ord_idx, "Đã huy động hết đội xe nhà / Vượt Max Distance xe"))
+        if not opened:
+            unassigned_pool.append((f_idx, "Đã dùng hết đội xe nhà / Vượt Max Distance -> Đẩy Pool 3PL GHTK"))
 
-    # ========================================================================
-    # 3. TỔNG HỢP BẢNG KẾT QUẢ CHI TIẾT
-    # ========================================================================
+    # ------------------------------------------------------------------------
+    # BƯỚC E: TỔNG HỢP LỘ TRÌNH, TIMELINE TỪNG ĐIỂM & BẢNG TẬP KẾT XE CUỐI CA
+    # ------------------------------------------------------------------------
     routes_summary = []
-    route_stops_detail = []
-    dropped_orders = []
+    stops_detail = []
+    fleet_check_rows = []
+    dropped_rows = []
 
-    for ord_idx, reason in unassigned_orders:
-        row_dict = orders.iloc[ord_idx].to_dict()
-        row_dict["DROP_REASON"] = reason
-        dropped_orders.append(row_dict)
+    for o_idx, reason in unassigned_pool:
+        d_row = orders.iloc[o_idx].to_dict()
+        d_row["DROP_REASON"] = reason
+        dropped_rows.append(d_row)
 
-    for r_obj in active_routes:
-        v_idx = r_obj["v_idx"]
-        seq = r_obj["order_indices"]
+    veh_route_map = {}
+
+    for ar in assigned_vehicle_routes:
+        v_idx = ar["v_idx"]
+        seq = ar["seq"]
         vid = str(fleet.loc[v_idx, "ID_VEHICLE"])
         truck_name = str(fleet.loc[v_idx, "TRUCK"])
         max_w = float(fleet.loc[v_idx, "MAX_WEIGHT_KG"])
@@ -749,75 +764,238 @@ def solve_morning_vrp_two_phase(
         var_c = float(fleet.loc[v_idx, "VARIABLE_COST"])
         spd = max(12.0, speed_lookup.get(vid, 32.0))
 
-        _, tot_dist, end_arr, rep_slack, tot_delay, stops_eval = _eval_route_metrics(
-            seq, orders, dist_km, arc_tf, spd, service_time_min, s1_end_min, allow_overtime_min
+        _, tot_dist, dep_min, ret_min, rep_slack, timeline = simulate_route_strict(
+            seq, orders, dist_km, arc_tf, spd, service_time_min, shift_end_min
         )
 
-        tot_w = 0.0
-        tot_v = 0.0
-        stop_ids = [depot_name]
+        tot_w = sum(float(orders.loc[x, "TOTAL_WEIGHT_KG"]) for x in seq)
+        tot_v = sum(float(orders.loc[x, "TOTAL_VOLUME_M3"]) for x in seq)
+        tot_units = sum(int(orders.loc[x, "QUANTITY"]) for x in seq)
+        tot_cost = round(fix_c + tot_dist * var_c, 0)
 
-        for stop_seq, st_info in enumerate(stops_eval, start=1):
-            oi = st_info["ord_idx"]
-            ord_row = orders.iloc[oi]
-            w_i = float(ord_row["TOTAL_WEIGHT_KG"])
-            v_i = float(ord_row["TOTAL_VOLUME_M3"])
-            tw_s = int(ord_row["TW_START_MIN"])
-            tw_e = int(ord_row["TW_END_MIN"])
-
-            tot_w += w_i
-            tot_v += v_i
-            stop_ids.append(str(ord_row["ORDER_ID"]))
-
-            route_stops_detail.append({
+        stop_codes = [depot_name]
+        for s_num, t_item in enumerate(timeline, start=1):
+            oi = t_item["ord_idx"]
+            orow = orders.iloc[oi]
+            stop_codes.append(str(orow["ORDER_ID"]))
+            stops_detail.append({
                 "Mã Xe": vid,
                 "Loại Xe": truck_name,
-                "Thứ Tự Điểm": stop_seq,
-                "Mã Đơn": ord_row["ORDER_ID"],
-                "Loại Đơn": ord_row["ORDER_SOURCE"],
-                "Cụm K-Medoids": int(ord_row["CLUSTER_ID"]),
-                "Khu Vực": ord_row["AREA_ZONE"],
-                "Khách Hàng": ord_row["CUSTOMER_NAME"],
-                "Địa Chỉ": ord_row["LOCATION"],
-                "Khung Giờ (Ai, Bi)": f"({tw_s}, {tw_e})",
-                "Giờ Đến Ti (Phút)": st_info["arr_min"],
-                "Slack Time (Bi - Ti)": st_info["slack_vi"],
-                "Độ Trễ (Phút)": st_info["delay_vi"],
-                "Trọng Lượng (kg)": w_i,
-                "Thể Tích (m³)": v_i
+                "Chặng": s_num,
+                "Mã Đơn": orow["ORDER_ID"],
+                "Loại Đơn": orow["ORDER_SOURCE"],
+                "Khu Vực": orow["AREA_ZONE"],
+                "Khách Hàng": orow["CUSTOMER_NAME"],
+                "Địa Chỉ": orow["LOCATION"],
+                "Khung Giờ Khách": f"{minutes_to_hhmm(orow['TW_START_MIN'], t0_abs_min)} - {minutes_to_hhmm(orow['TW_END_MIN'], t0_abs_min)}",
+                "Giờ Xe Đến": minutes_to_hhmm(t_item["arr_min"], t0_abs_min),
+                "Slack Dư (Phút)": t_item["slack_vi"],
+                "Trạng Thái": "✅ Đúng giờ (0p trễ)",
+                "Trọng Lượng (kg)": float(orow["TOTAL_WEIGHT_KG"]),
+                "Thể Tích (m³)": float(orow["TOTAL_VOLUME_M3"]),
+                "LAT": float(orow["LAT"]),
+                "LNG": float(orow["LNG"])
             })
+        stop_codes.append(depot_name)
 
-        tot_cost = round(fix_c + tot_dist * var_c, 0)
-        stop_ids.append(depot_name)
-
+        pct_dist = round((tot_dist / max_d) * 100, 1) if max_d > 0 else 0
         routes_summary.append({
             "Mã Xe": vid,
             "Loại Xe": truck_name,
-            "Số Điểm Giao": len(seq),
-            "Lộ Trình Chi Tiết": " -> ".join(stop_ids),
+            "Số Đơn": f"{len(seq)} (Hard: {ar['hard_count']} | Flex: {len(seq)-ar['hard_count']})",
+            "Tổng Units": tot_units,
+            "Lộ Trình Chi Tiết": " ➔ ".join(stop_codes),
+            "Xuất Phát": minutes_to_hhmm(dep_min, t0_abs_min),
+            "Về Kho": minutes_to_hhmm(ret_min, t0_abs_min),
             "Quãng Đường (km)": tot_dist,
-            "Giới Hạn Max Dist (km)": max_d,
-            "% Quãng Đường": round((tot_dist / max_d) * 100, 1) if max_d > 0 else 0,
+            "% Max Dist": pct_dist,
             "Tải Trọng (kg)": round(tot_w, 1),
-            "% Lấp Đầy Tải": round((tot_w / max_w) * 100, 1) if max_w > 0 else 0,
-            "Thể Tích (m³)": round(tot_v, 3),
-            "% Lấp Đầy Thể Tích": round((tot_v / max_v) * 100, 1) if max_v > 0 else 0,
-            "Slack Đại Diện Tuyến (Phút)": rep_slack,
-            "Giờ Về Kho (Phút từ T0)": end_arr,
+            "% Tải Trọng": round((tot_w / max_w) * 100, 1) if max_w > 0 else 0,
+            "Slack Đại Diện (Phút)": rep_slack,
             "Chi Phí Tuyến (VNĐ)": tot_cost
         })
 
+        veh_route_map[v_idx] = {
+            "dist_km": tot_dist,
+            "pct_dist": pct_dist,
+            "work_min": ret_min - dep_min,
+            "ret_hhmm": minutes_to_hhmm(ret_min, t0_abs_min)
+        }
+
+    # Bảng tập kết hạm đội xe cuối Ca Sáng (Milestone 25% Xanh / 50% Vàng / >75% Đỏ)
+    for v_idx in range(num_vehicles):
+        vid = str(fleet.loc[v_idx, "ID_VEHICLE"])
+        truck_name = str(fleet.loc[v_idx, "TRUCK"])
+        max_d = float(fleet.loc[v_idx, "MAX_DISTANCE"])
+        if v_idx in veh_route_map:
+            info = veh_route_map[v_idx]
+            pct = info["pct_dist"]
+            if pct <= 25:
+                ms = "🟢 <= 25% (Rất khỏe - Sẵn sàng Ca Chiều)"
+            elif pct <= 50:
+                ms = "🟡 <= 50% (Trung bình - Dùng được Ca Chiều)"
+            elif pct < 75:
+                ms = "🟠 50% - 75% (Đủ điều kiện Ca Chiều)"
+            else:
+                ms = "🔴 >= 75% (Chạm ngưỡng - Nghỉ Ca Chiều)"
+
+            fleet_check_rows.append({
+                "Mã Xe": vid,
+                "Loại Xe": truck_name,
+                "Trạng Thái Tập Kết": "Đã về kho",
+                "Giờ Về Kho": info["ret_hhmm"],
+                "Đã Chạy (km)": info["dist_km"],
+                "Hạn Mức Max (km)": max_d,
+                "% Quãng Đường": pct,
+                "Thời Gian Chạy (Phút)": info["work_min"],
+                "Milestone & Điều Phối Ca Chiều": ms
+            })
+        else:
+            fleet_check_rows.append({
+                "Mã Xe": vid,
+                "Loại Xe": truck_name,
+                "Trạng Thái Tập Kết": "Đang chờ tại kho",
+                "Giờ Về Kho": "-",
+                "Đã Chạy (km)": 0.0,
+                "Hạn Mức Max (km)": max_d,
+                "% Quãng Đường": 0.0,
+                "Thời Gian Chạy (Phút)": 0,
+                "Milestone & Điều Phối Ca Chiều": "🟢 0% (Chưa xuất phát - Sẵn sàng Ca Chiều)"
+            })
+
     return {
-        "solved": True,
-        "k_info": {"k_cap": round(k_cap, 2), "k_time": int(k_time), "k_optimal": k_optimal},
+        "depot_info": {"name": depot_name, "lat": depot_lat, "lng": depot_lng},
         "orders_clustered": orders,
         "routes_summary_df": pd.DataFrame(routes_summary),
-        "route_stops_df": pd.DataFrame(route_stops_detail),
-        "dropped_orders_df": pd.DataFrame(dropped_orders)
+        "route_stops_df": pd.DataFrame(stops_detail),
+        "fleet_check_df": pd.DataFrame(fleet_check_rows),
+        "dropped_orders_df": pd.DataFrame(dropped_rows)
     }
 
+# ----------------------------------------------------------------------------
+# GIAO DIỆN TRỰC QUAN HÓA BƯỚC 2 (BẢN ĐỒ TUYẾN + TIMELINE TỪNG XE)
+# ----------------------------------------------------------------------------
+ROUTE_PALETTE = [
+    [230, 57, 70], [29, 53, 87], [42, 157, 143], [233, 196, 106],
+    [244, 162, 97], [131, 56, 236], [58, 134, 255], [255, 0, 110],
+    [6, 214, 160], [17, 138, 178], [239, 71, 111], [255, 209, 102]
+]
+
+def render_visual_route_explorer(res: dict):
+    df_routes = res["routes_summary_df"]
+    df_stops = res["route_stops_df"]
+    depot = res["depot_info"]
+
+    if df_routes.empty or df_stops.empty:
+        return
+
+    st.markdown("### 🗺️ Trực Quan Hóa Lộ Trình & Timeline Từng Xe")
+
+    veh_options = ["Tất cả các xe đang chạy"] + df_routes["Mã Xe"].tolist()
+    selected_veh = st.selectbox("🔍 Chọn xe để soi chi tiết bản đồ & lịch trình từng điểm:", veh_options, key="m3_vis_veh")
+
+    # 1. BẢN ĐỒ PYDECK VẼ TUYẾN ĐƯỜNG
+    path_data = []
+    point_data = [{
+        "name": f"🏭 KHO: {depot['name']}",
+        "info": "Điểm xuất phát & tập kết",
+        "lat": depot["lat"],
+        "lng": depot["lng"],
+        "color": [0, 0, 0],
+        "radius": 220
+    }]
+
+    for idx_v, r_row in df_routes.iterrows():
+        vid = r_row["Mã Xe"]
+        if selected_veh != "Tất cả các xe đang chạy" and vid != selected_veh:
+            continue
+        color = ROUTE_PALETTE[idx_v % len(ROUTE_PALETTE)]
+        v_stops = df_stops[df_stops["Mã Xe"] == vid].sort_values("Chặng")
+
+        coords = [[depot["lng"], depot["lat"]]]
+        for _, s_row in v_stops.iterrows():
+            coords.append([float(s_row["LNG"]), float(s_row["LAT"])])
+            point_data.append({
+                "name": f"[{vid} - Chặng {s_row['Chặng']}] {s_row['Mã Đơn']}",
+                "info": f"Đến: {s_row['Giờ Xe Đến']} | Khung: {s_row['Khung Giờ Khách']} | Dư: {s_row['Slack Dư (Phút)']}p",
+                "lat": float(s_row["LAT"]),
+                "lng": float(s_row["LNG"]),
+                "color": color,
+                "radius": 130
+            })
+        coords.append([depot["lng"], depot["lat"]])
+
+        path_data.append({
+            "vehicle": f"{vid} ({r_row['Loại Xe']})",
+            "summary": f"{r_row['Quãng Đường (km)']} km | {r_row['Số Đơn']}",
+            "path": coords,
+            "color": color
+        })
+
+    view_state = pdk.ViewState(latitude=depot["lat"], longitude=depot["lng"], zoom=11.5, pitch=0)
+    layer_paths = pdk.Layer(
+        "PathLayer",
+        data=path_data,
+        get_path="path",
+        get_color="color",
+        width_scale=20,
+        width_min_pixels=3,
+        pickable=True
+    )
+    layer_points = pdk.Layer(
+        "ScatterplotLayer",
+        data=point_data,
+        get_position="[lng, lat]",
+        get_fill_color="color",
+        get_radius="radius",
+        pickable=True
+    )
+    st.pydeck_chart(pdk.Deck(
+        layers=[layer_paths, layer_points],
+        initial_view_state=view_state,
+        tooltip={"text": "{name}\n{info}{vehicle}\n{summary}"}
+    ))
+
+    # 2. THẺ TIMELINE HÀNH TRÌNH CHI TIẾT TỪNG XE
+    st.markdown("### ⏱️ Sơ Đồ Hành Trình Chi Tiết Từng Xe (Kiểm Soát Giờ Đến & Slack Time)")
+    for idx_v, r_row in df_routes.iterrows():
+        vid = r_row["Mã Xe"]
+        if selected_veh != "Tất cả các xe đang chạy" and vid != selected_veh:
+            continue
+
+        v_stops = df_stops[df_stops["Mã Xe"] == vid].sort_values("Chặng")
+        header_txt = (
+            f"🚚 **{vid} — {r_row['Loại Xe']}** | "
+            f"📦 {r_row['Số Đơn']} | "
+            f"🛣️ {r_row['Quãng Đường (km)']} km ({r_row['% Max Dist']}%) | "
+            f"⚖️ {r_row['Tải Trọng (kg)']} kg ({r_row['% Tải Trọng']}%) | "
+            f"🕒 {r_row['Xuất Phát']} ➔ {r_row['Về Kho']} | "
+            f"✅ 0 phút trễ"
+        )
+        with st.expander(header_txt, expanded=(selected_veh != "Tất cả các xe đang chạy" or idx_v < 2)):
+            c_a, c_b = st.columns(2)
+            c_a.progress(min(1.0, float(r_row["% Tải Trọng"]) / 100.0), text=f"Tải trọng: {r_row['% Tải Trọng']}%")
+            c_b.progress(min(1.0, float(r_row["% Max Dist"]) / 100.0), text=f"Quãng đường: {r_row['% Max Dist']}%")
+
+            # Chuỗi hành trình trực quan từng điểm
+            steps_html = [f"🏭 **Kho ({r_row['Xuất Phát']})**"]
+            for _, s_row in v_stops.iterrows():
+                tag_type = "🔴 Hard" if "Hardcore" in str(s_row["Loại Đơn"]) else "🔵 Flex"
+                steps_html.append(
+                    f"**Chặng {s_row['Chặng']}: {s_row['Mã Đơn']}** ({tag_type}) — "
+                    f"Đến **{s_row['Giờ Xe Đến']}** *(Khung {s_row['Khung Giờ Khách']} | Dư {s_row['Slack Dư (Phút)']}p ✅)*"
+                )
+            steps_html.append(f"🏁 **Về Kho ({r_row['Về Kho']})**")
+            st.markdown(" ➔ ".join(steps_html))
+
+            st.dataframe(
+                v_stops[["Chặng", "Mã Đơn", "Loại Đơn", "Khu Vực", "Địa Chỉ", "Khung Giờ Khách", "Giờ Xe Đến", "Slack Dư (Phút)", "Trạng Thái", "Trọng Lượng (kg)"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
 def render_step2_morning_routing(df_fleet: pd.DataFrame, df_warehouse: pd.DataFrame, pre_routing_cfg: dict):
-    st.subheader("2️⃣ Bước 2: Định Tuyến 2 Pha (Pha 1: Hardcore OR-Tools ➡️ Pha 2: Insertion Flexible)")
+    st.subheader("2️⃣ Bước 2: Tạo Tuyến Cơ Sở Hardcore (Clarke-Wright + 2-Opt) ➡️ Chèn Đơn Flexible")
 
     if "m3_shift_pools" not in st.session_state:
         st.warning("⚠️ Vui lòng hoàn tất Bước 1 phía trên trước.")
@@ -826,76 +1004,64 @@ def render_step2_morning_routing(df_fleet: pd.DataFrame, df_warehouse: pd.DataFr
     shift_pools = st.session_state["m3_shift_pools"]
     df_morning = shift_pools["pool_shift_1"].copy()
     s1_name = shift_pools["shift_1_name"]
+    t0_abs = shift_pools["t0_abs_min"]
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2 = st.columns(2)
     service_time = c1.number_input("⏱️ Thời gian bốc dỡ mỗi điểm (phút):", min_value=1, max_value=60, value=8, key="m3_svc_time")
-    allow_ot = c2.number_input("⏳ Thời gian thương lượng về muộn cho phép (phút):", min_value=0, max_value=60, value=15, key="m3_allow_ot")
-    c3.metric(f"📦 Quy mô {s1_name}", f"{len(df_morning)} đơn | {len(df_fleet)} xe sẵn sàng")
+    c2.metric(f"📦 Quy mô {s1_name}", f"{len(df_morning)} đơn | {len(df_fleet)} xe sẵn sàng (Cam kết 0 phút trễ)")
 
-    if st.button(f"🚀 Chạy Tối Ưu 2 Pha {s1_name} (Ưu Tiên Xe Máy/Van Nội Đô)", type="primary", key="btn_run_morning_vrp"):
-        with st.spinner("Đang chạy Pha 1 (Hardcore OR-Tools) & Pha 2 (Best-Fit Insertion Flexible)..."):
-            vrp_res = solve_morning_vrp_two_phase(
+    if st.button(f"🚀 Chạy Định Tuyến Chuẩn Nghiệp Vụ ({s1_name})", type="primary", key="btn_run_morning_vrp"):
+        with st.spinner("Đang phân cụm K-Medoids, dựng tuyến cơ sở Hardcore và chèn đơn Flexible..."):
+            vrp_res = solve_morning_exact_business_logic(
                 df_morning_orders=df_morning,
                 df_fleet=df_fleet,
                 df_warehouse=df_warehouse,
                 pre_routing_cfg=pre_routing_cfg,
-                service_time_min=int(service_time),
-                allow_overtime_min=int(allow_ot)
+                t0_abs_min=t0_abs,
+                service_time_min=int(service_time)
             )
             st.session_state["m3_morning_vrp_result"] = vrp_res
 
     if "m3_morning_vrp_result" in st.session_state:
         res = st.session_state["m3_morning_vrp_result"]
-        k_info = res["k_info"]
         df_routes = res["routes_summary_df"]
         df_stops = res["route_stops_df"]
+        df_check = res["fleet_check_df"]
         df_dropped = res["dropped_orders_df"]
-
-        st.info(
-            f"📐 **Phân cụm K-Medoids:** `K_capacity = {k_info['k_cap']}` | `K_time = {k_info['k_time']}` "
-            f"➡️ **`K_optimal = {k_info['k_optimal']}` cụm**"
-        )
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("🚚 Xe Nhà Xuất Phát", f"{len(df_routes)} / {len(df_fleet)} xe")
-        k2.metric("✅ Đơn Xe Nhà Giao", f"{len(df_stops)} / {len(df_morning)} đơn")
+        k2.metric("✅ Đơn Giao Đúng Hẹn (0p Trễ)", f"{len(df_stops)} / {len(df_morning)} đơn")
         k3.metric("🛣️ Tổng Quãng Đường", f"{df_routes['Quãng Đường (km)'].sum():,.1f} km" if not df_routes.empty else "0 km")
         k4.metric("💰 Tổng Chi Phí Tuyến", f"{df_routes['Chi Phí Tuyến (VNĐ)'].sum():,.0f} đ" if not df_routes.empty else "0 đ")
 
-        st.markdown("#### 1. Bảng Phân Cụm K-Medoids, Vùng Địa Lý & Nhóm Xe Lý Tưởng (Ưu Tiên Xe Nhỏ Nội Đô)")
-        st.dataframe(
-            res["orders_clustered"][["ORDER_ID", "ORDER_SOURCE", "AREA_ZONE", "TRAFFIC_FACTOR", "CLUSTER_ID", "IDEAL_VEHICLE_IDS", "TW_START_MIN", "TW_END_MIN", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3"]],
-            use_container_width=True,
-            hide_index=True
-        )
+        # Giao diện trực quan bản đồ + timeline từng xe
+        render_visual_route_explorer(res)
 
-        st.markdown("#### 2. Tổng Hợp Lộ Trình Đội Xe Nhà (Đã Ghép Đủ Cả Đơn Hardcore & Flexible)")
+        st.markdown("### 📋 Bảng Tổng Hợp Tuyến Xe Nhà")
         if not df_routes.empty:
             st.dataframe(df_routes, use_container_width=True, hide_index=True)
 
-        st.markdown("#### 3. Chi Tiết Điểm Giao & Slack Time ($B_i - T_i$) Từng Chặng")
-        if not df_stops.empty:
-            st.dataframe(df_stops, use_container_width=True, hide_index=True)
+        st.markdown("### 🏁 Bảng Tập Kết Hạm Đội Xe Cuối Ca Sáng (Lọc Xe < 75% Cho Ca Chiều)")
+        st.dataframe(df_check, use_container_width=True, hide_index=True)
 
         if not df_dropped.empty:
             st.warning(f"📦 **Pool 3PL Giao Hàng Tiết Kiệm ({len(df_dropped)} đơn):**")
-            st.dataframe(df_dropped[["ORDER_ID", "CUSTOMER_NAME", "LOCATION", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "DROP_REASON"]], use_container_width=True, hide_index=True)
-        else:
-            st.success("🎉 100% đơn hàng Ca Sáng đã được phục vụ trọn vẹn bằng đội xe nhà!")
+            st.dataframe(df_dropped[["ORDER_ID", "ORDER_SOURCE", "CUSTOMER_NAME", "LOCATION", "TOTAL_WEIGHT_KG", "TOTAL_VOLUME_M3", "DROP_REASON"]], use_container_width=True, hide_index=True)
 
         out_dir = "output_routing"
         os.makedirs(out_dir, exist_ok=True)
         xlsx_path = os.path.join(out_dir, "STEP2_MORNING_VRP_RESULT.xlsx")
         with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
             df_routes.to_excel(writer, sheet_name="TONG_HOP_TUYEN_XE", index=False)
-            df_stops.to_excel(writer, sheet_name="CHI_TIET_DIEM_GIAO", index=False)
-            res["orders_clustered"].to_excel(writer, sheet_name="PHAN_CUM_KMEDOIDS", index=False)
+            df_stops.to_excel(writer, sheet_name="TIMELINE_DIEM_GIAO", index=False)
+            df_check.to_excel(writer, sheet_name="TAP_KET_XE_CUOI_CA", index=False)
             if not df_dropped.empty:
                 df_dropped.to_excel(writer, sheet_name="POOL_3PL_GHTK", index=False)
 
         with open(xlsx_path, "rb") as f:
             st.download_button(
-                label="⬇️ Tải Output Bước 2 (STEP2_MORNING_VRP_RESULT.xlsx)",
+                label="⬇️ Tải Toàn Bộ Kết Quả Ca Sáng (STEP2_MORNING_VRP_RESULT.xlsx)",
                 data=f,
                 file_name="STEP2_MORNING_VRP_RESULT.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
