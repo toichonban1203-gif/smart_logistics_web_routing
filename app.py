@@ -2,6 +2,8 @@ import subprocess
 import time
 import spaces
 import gradio as gr
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 @spaces.GPU
 def dummy_gpu():
@@ -11,13 +13,32 @@ def dummy_gpu():
 subprocess.Popen([
     "streamlit", "run", "main_app.py",
     "--server.port", "8501",
-    "--server.address", "0.0.0.0",
-    "--server.headless", "true"
+    "--server.address", "127.0.0.1",
+    "--server.headless", "true",
+    "--server.enableCORS", "false",
+    "--server.enableXsrfProtection", "false"
 ])
 time.sleep(3)
 
-# Nhúng ứng dụng Streamlit vào giao diện Gradio trên cổng 7860 của Hugging Face
-with gr.Blocks(fill_height=True) as demo:
-    gr.HTML('<iframe src="http://localhost:8501" width="100%" height="900px" frameborder="0"></iframe>')
+# Dùng Gradio mount vào FastAPI để điều hướng thẳng sang Streamlit
+app = FastAPI()
 
-demo.launch(server_name="0.0.0.0", server_port=7860)
+with gr.Blocks() as demo:
+    gr.Markdown("Đang tải ứng dụng...")
+
+@app.get("/", response_class=HTMLResponse)
+def root():
+    return """
+    <html>
+      <head>
+        <meta http-equiv="refresh" content="0; url=/streamlit/" />
+      </head>
+      <body></body>
+    </html>
+    """
+
+app = gr.mount_gradio_app(app, demo, path="/gradio")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=7860)
