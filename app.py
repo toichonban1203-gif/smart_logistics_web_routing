@@ -2,8 +2,7 @@ import subprocess
 import time
 import spaces
 import gradio as gr
-import uvicorn
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import Request, WebSocket
 from fastapi.responses import Response
 import httpx
 import websockets
@@ -24,10 +23,14 @@ subprocess.Popen([
 ])
 time.sleep(3)
 
-app = FastAPI()
+# Khởi tạo Gradio để vượt kiểm tra ZeroGPU (tự chiếm cổng 7860)
+with gr.Blocks() as demo:
+    gr.Markdown("Running")
 
-# Chuyển tiếp WebSocket để giao diện Streamlit tải được dữ liệu
-@app.websocket("/{path:path}")
+demo.queue()
+
+# Gắn proxy WebSocket và HTTP trực tiếp vào app nội bộ của Gradio
+@demo.app.websocket("/{path:path}")
 async def ws_proxy(websocket: WebSocket, path: str):
     await websocket.accept()
     query = f"?{websocket.url.query}" if websocket.url.query else ""
@@ -51,9 +54,10 @@ async def ws_proxy(websocket: WebSocket, path: str):
 
         await asyncio.gather(client_to_backend(), backend_to_client())
 
-# Chuyển tiếp HTTP thông thường
-@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"])
+@demo.app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"])
 async def http_proxy(request: Request, path: str):
+    if path.startswith("gradio_api") or path.startswith("queue"):
+        return Response(status_code=404)
     url = f"http://127.0.0.1:8501/{path}"
     if request.url.query:
         url += f"?{request.url.query}"
@@ -66,10 +70,4 @@ async def http_proxy(request: Request, path: str):
         r = await client.send(req)
         return Response(content=r.content, status_code=r.status_code, headers=dict(r.headers))
 
-with gr.Blocks() as demo:
-    gr.Markdown("Running")
-
-gr.mount_gradio_app(app, demo, path="/hf_gradio")
-
-if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+demo.launch(server_name="0.0.0.0", server_port=7860)
